@@ -1,19 +1,32 @@
 from __future__ import annotations
-import hmac, hashlib, time
+import hmac, hashlib, re, time
+
+_HEADER = re.compile(r't=([1-9][0-9]{0,14}),v1=([0-9a-f]{64})')
+
+def _key(secret: str) -> bytes:
+    if not isinstance(secret, str) or not secret: raise ValueError('secret must be a non-empty string')
+    return secret.encode()
 
 def sign(secret: str, payload: bytes, *, timestamp: int|None=None) -> dict:
     ts = int(time.time()) if timestamp is None else int(timestamp)
-    msg = str(ts).encode() + b'.' + payload
-    sig = hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()
+    if ts <= 0: raise ValueError('timestamp must be positive')
+    sig = hmac.new(_key(secret), str(ts).encode() + b'.' + payload, hashlib.sha256).hexdigest()
     return {'timestamp': ts, 'signature': sig, 'header': f't={ts},v1={sig}'}
 
-def verify(secret: str, payload: bytes, header: str, *, tolerance_seconds: int=300, now: int|None=None) -> dict:
+def verify(secret: str, payload: bytes, header: str, *, tolerance_seconds: int=300, now: int|None=None, seen: dict|None=None) -> dict:
+    """A malformed header is refused, never an exception.
+
+    A valid message can be sent again until it leaves the time window. Pass the same `seen` dict on every call to refuse
+    repeats; several processes need a shared store with the same meaning."""
+    if type(tolerance_seconds) is not int or tolerance_seconds < 0: raise ValueError('tolerance_seconds must be a whole number, 0 or more')
     now = int(time.time()) if now is None else int(now)
-    parts = dict(item.split('=',1) for item in header.split(',') if '=' in item)
-    ts = int(parts.get('t','0'))
-    sig = parts.get('v1','')
-    if not ts or not sig: return {'ok':False,'reason':'missing timestamp/signature'}
+    m = _HEADER.fullmatch(header) if isinstance(header, str) else None
+    if not m: return {'ok':False,'reason':'missing or malformed timestamp/signature'}
+    ts, sig = int(m[1]), m[2]
+    if not hmac.compare_digest(sig, sign(secret, payload, timestamp=ts)['signature']): return {'ok':False,'reason':'signature mismatch'}
     if abs(now-ts) > tolerance_seconds: return {'ok':False,'reason':'timestamp outside tolerance'}
-    expected = sign(secret, payload, timestamp=ts)['signature']
-    ok = hmac.compare_digest(sig, expected)
-    return {'ok':ok, 'reason':'ok' if ok else 'signature mismatch'}
+    if seen is not None:
+        for old in [k for k, t in list(seen.items()) if abs(now-t) > tolerance_seconds]: seen.pop(old, None)
+        if sig in seen: return {'ok':False,'reason':'already received'}
+        seen[sig] = ts
+    return {'ok':True,'reason':'ok'}
