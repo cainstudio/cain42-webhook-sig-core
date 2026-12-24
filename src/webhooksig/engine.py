@@ -1,7 +1,9 @@
 from __future__ import annotations
-import hmac, hashlib, re, time
+import hmac, hashlib, re, threading, time
 
 _HEADER = re.compile(r't=([1-9][0-9]{0,14}),v1=([0-9a-f]{64})')
+
+_LOCK = threading.Lock()   # looking up and adding to `seen` is one step
 
 def _key(secret: str) -> bytes:
     if not isinstance(secret, str) or not secret: raise ValueError('secret must be a non-empty string')
@@ -26,7 +28,8 @@ def verify(secret: str, payload: bytes, header: str, *, tolerance_seconds: int=3
     if not hmac.compare_digest(sig, sign(secret, payload, timestamp=ts)['signature']): return {'ok':False,'reason':'signature mismatch'}
     if abs(now-ts) > tolerance_seconds: return {'ok':False,'reason':'timestamp outside tolerance'}
     if seen is not None:
-        for old in [k for k, t in list(seen.items()) if abs(now-t) > tolerance_seconds]: seen.pop(old, None)
-        if sig in seen: return {'ok':False,'reason':'already received'}
-        seen[sig] = ts
+        with _LOCK:
+            for old in [k for k, t in seen.items() if abs(now-t) > tolerance_seconds]: del seen[old]
+            if sig in seen: return {'ok':False,'reason':'already received'}
+            seen[sig] = ts
     return {'ok':True,'reason':'ok'}
